@@ -228,6 +228,7 @@ exec(compile(sys.stdin.read(), '<installer>', 'exec'))
         # It must fail before touching any real installation directory.
         script = (self.source / "scripts/install.sh").read_text()
         program = script.split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+        self.assertEqual(program.count('"/run/lock/pve-glacier.lock"'), 1)
         program = program.replace('"/run/lock/pve-glacier.lock"', repr(str(lock)))
         result = subprocess.run([sys.executable, "-", str(self.source), ""], input=program,
                                 capture_output=True, text=True, timeout=30,

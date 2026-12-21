@@ -3,7 +3,7 @@
   "rclone_config": "/root/.config/rclone/rclone.conf",
   "staging_dir": "/var/lib/vz/frostkeep",
   "state_dir": "/var/lib/frostkeep",
-  "lock_file": "/run/lock/pve-glacier.lock",
+  "lock_file": "/run/frostkeep/frostkeep.lock",
   "exclude_guests": [],
   "minimum_free_bytes": 10737418240,
   "command_timeout_seconds": 86400,

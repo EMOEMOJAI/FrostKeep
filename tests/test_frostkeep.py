@@ -702,6 +702,86 @@ class LockTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(fd)
 
+    def test_default_lock_is_in_private_runtime_directory(self):
+        self.assertEqual(fk.DEFAULTS["lock_file"], "/run/frostkeep/frostkeep.lock")
+
+    def test_example_config_validates_and_names_default_lock(self):
+        example = MODULE.parents[2] / "config/frostkeep.example.json"
+        path = self.path.with_name("config.json")
+        path.write_text(example.read_text())
+        path.chmod(0o600)
+        cfg = fk.load_config(path)
+        self.assertEqual(cfg["lock_file"], "/run/frostkeep/frostkeep.lock")
+        self.assertEqual(cfg["lock_file"], fk.DEFAULTS["lock_file"])
+
+    def umask(self, value):
+        previous = os.umask(value)
+        self.addCleanup(os.umask, previous)
+        return previous
+
+    def test_missing_parent_is_created_private_under_any_umask(self):
+        base = self.path.parent
+        base.chmod(0o755)
+        for index, mask in enumerate((0o022, 0o000, 0o077, 0o277)):
+            with self.subTest(umask=oct(mask)):
+                self.umask(mask)
+                lock = base / f"frostkeep-{index}" / "frostkeep.lock"
+                with fk.Lock(lock):
+                    # Lock leaves the process umask alone.
+                    self.assertEqual(os.umask(mask), mask)
+                    self.assertEqual(lock.parent.stat().st_mode & 0o7777, 0o700)
+                    self.assertEqual(lock.stat().st_mode & 0o777, 0o600 & ~mask)
+                self.assertEqual(base.stat().st_mode & 0o7777, 0o755)
+                self.assertTrue(lock.is_file())
+        for fd in self.opened:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_only_the_lock_parent_is_made_private(self):
+        self.umask(0o022)
+        ancestor = self.path.parent / "ancestor"
+        lock = ancestor / "frostkeep" / "frostkeep.lock"
+        with fk.Lock(lock):
+            pass
+        self.assertEqual(lock.parent.stat().st_mode & 0o7777, 0o700)
+        # Missing ancestors keep today's mkdir defaults.
+        self.assertEqual(ancestor.stat().st_mode & 0o7777, 0o755)
+        with fk.Lock(lock):
+            pass
+        self.assertEqual(lock.parent.stat().st_mode & 0o7777, 0o700)
+
+    def test_sticky_world_writable_parent_is_used_unchanged(self):
+        parent = self.path.parent / "shared"
+        parent.mkdir()
+        parent.chmod(0o1777)
+        self.umask(0o022)
+        lock = parent / "run.lock"
+        with fk.Lock(lock):
+            pass
+        with fk.Lock(lock):
+            pass
+        self.assertEqual(parent.stat().st_mode & 0o7777, 0o1777)
+        self.assertTrue(lock.is_file())
+
+    def test_existing_parent_mode_is_never_changed(self):
+        self.umask(0o022)
+        for mode in (0o700, 0o755, 0o750, 0o775, 0o777, 0o300):
+            with self.subTest(mode=oct(mode)):
+                parent = self.path.parent / f"existing-{mode:o}"
+                parent.mkdir()
+                parent.chmod(mode)
+                try:
+                    with fk.Lock(parent / "run.lock"):
+                        self.assertEqual(parent.stat().st_mode & 0o7777, mode)
+                    self.assertEqual(parent.stat().st_mode & 0o7777, mode)
+                finally:
+                    parent.chmod(0o700)
+
+    def test_safety_check_never_creates_missing_parent(self):
+        lock = self.path.parent / "frostkeep" / "frostkeep.lock"
+        self.assertFalse(fk.lock_unsafe(lock))
+        self.assertFalse(lock.parent.exists())
+
     def test_keyboard_interrupt_propagates_and_closes_descriptor(self):
         for error in (KeyboardInterrupt(), fk.Interrupted("stop")):
             with self.subTest(error=type(error).__name__):

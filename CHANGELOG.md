@@ -5,6 +5,8 @@
 - Report unsafe or unopenable lock files as `lock_unverifiable` instead of a held lock in health and status.
 - Refuse restore downloads and guest restores under directories another user could rename or replace.
 - Require Python 3.11 or later; Python 3.10 has reached end of life.
+- Move the default lock to `/run/frostkeep/frostkeep.lock` in a root-only directory, so other local users cannot block backups by planting the lock in `/run/lock`. Configurations that set `lock_file` keep their path.
+- A configuration without `lock_file` changes lock path on upgrade or downgrade; do not install or downgrade while a restore, cleanup or verification is in progress.
 
 ## 0.3.0 — 2026-09-21
 
