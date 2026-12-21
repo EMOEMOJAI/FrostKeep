@@ -31,8 +31,9 @@ DEFAULTS = {
     "rclone_config": "/root/.config/rclone/rclone.conf",
     "staging_dir": "/var/lib/vz/frostkeep",
     "state_dir": "/var/lib/frostkeep",
-    # Shared with the original script to prevent overlap during migration.
-    "lock_file": "/run/lock/pve-glacier.lock",
+    # The parent is a root-only directory created on demand. Migrations from the
+    # original script set the legacy /run/lock/pve-glacier.lock path explicitly.
+    "lock_file": "/run/frostkeep/frostkeep.lock",
     "exclude_guests": [],
     "minimum_free_bytes": 10737418240,
     "command_timeout_seconds": 86400,
@@ -225,7 +226,23 @@ class Lock:
 
     def __enter__(self):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            parent = self.path.parent
+            # Equivalent to parent.mkdir(mode=0o700, parents=True, exist_ok=True),
+            # split so that only a directory this call created is chmodded.
+            parent.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                parent.mkdir(mode=0o700)
+            except OSError:
+                # As exist_ok=True: an existing directory is used unchanged.
+                if not parent.is_dir():
+                    raise
+            else:
+                # mkdir's mode is masked by the umask; never leave a looser directory.
+                directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fchmod(directory, 0o700)
+                finally:
+                    os.close(directory)
             self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             info = os.fstat(self.fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:

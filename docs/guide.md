@@ -35,13 +35,15 @@ Install with `sudo bash scripts/install.sh`, then edit `/etc/frostkeep/config.js
 | `maximum_backup_age_hours` | `840`; full-backup freshness threshold |
 | `notification_command` | `[]`; optional executable and argument array |
 
-Advanced defaults for host paths, database capture, command timeouts and the shared lock are in [the library](../lib/frostkeep/frostkeep.py). Configuration is JSON data; unknown keys are rejected. Use `frostkeep --config /absolute/private/config.json COMMAND` for another configuration. Prefer a root-only directory for `lock_file`; health reports `lock_unverifiable` when the lock cannot be opened safely.
+Advanced defaults for host paths, database capture, command timeouts and the shared lock are in [the library](../lib/frostkeep/frostkeep.py). Configuration is JSON data; unknown keys are rejected. Use `frostkeep --config /absolute/private/config.json COMMAND` for another configuration. The default `lock_file` is `/run/frostkeep/frostkeep.lock`; FrostKeep creates its directory root-only (`0700`) when missing. Prefer a root-only directory for any other `lock_file`; health reports `lock_unverifiable` when the lock cannot be opened safely.
+
+To change `lock_file` on an existing installation, disable the scheduler entry (cron line or `frostkeep.timer`), confirm `frostkeep.service` is inactive and no `frostkeep` process is running, and make sure no restore, cleanup or resume session is open. Then edit the configuration, run `frostkeep backup --check` and re-enable the scheduler. `frostkeep status` alone does not prove the lock is free. When the configuration has no `lock_file` key, the lock path follows the installed version, so no restore, cleanup or verification may be in progress during an install or downgrade.
 
 An explicit rclone config file is required. `RCLONE_*` overrides, including config-password injection, are removed. Unattended operation requires a readable working config protected by root permissions and host disk security. Keep software patched and rerun preflight after Proxmox upgrades; container snapshot checks use installed Proxmox internals.
 
 ### Existing installations
 
-Wait for active jobs to finish, verify their coverage, and save old scripts/configuration outside this project. Before installing, create the private FrostKeep configuration with your existing remote and exclusions. Retain `/run/lock/pve-glacier.lock` to prevent old/new overlap. Install, run preflight and test one guest before changing schedules. Legacy date-only archives use the manual recovery procedure below.
+Wait for active jobs to finish, verify their coverage, and save old scripts/configuration outside this project. Before installing, create the private FrostKeep configuration with your existing remote and exclusions. Set `"lock_file": "/run/lock/pve-glacier.lock"` in that configuration until the old scheduler is removed, to prevent old/new overlap; the example configuration no longer uses this path. Install, run preflight and test one guest before changing schedules. Legacy date-only archives use the manual recovery procedure below.
 
 The installer stages files and rolls back catchable failures. After SIGKILL or power loss, inspect private `.frostkeep-install-*` recovery directories and reinstall before reactivating scheduling.
 
