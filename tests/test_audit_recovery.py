@@ -363,6 +363,80 @@ class FullBackupHealthTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(payload['reasons'].count('backup_interrupted'), 1)
 
+    def make_lock_unsafe(self, symlink=False):
+        lock = Path(self.cfg['lock_file'])
+        lock.unlink(missing_ok=True)
+        if symlink:
+            # O_NOFOLLOW makes open itself fail, as a planted link would.
+            lock.symlink_to(self.root / 'planted-lock-target')
+        else:
+            lock.write_text('')
+            lock.chmod(0o666)
+
+    def test_unsafe_lock_with_running_record_is_interrupted_and_unverifiable(self):
+        self.cfg['notification_command'] = ['/test/notify']
+        self.backup()
+        code, payload = self.health()
+        self.assertEqual((code, payload['status'], payload['reasons']), (0, 'healthy', []))
+        state = Path(self.cfg['state_dir'])
+        for name in ('latest.json', 'full-latest.json'):
+            fk.atomic_json(state / name, dict(self.latest(), status='running'))
+        with fk.Lock(self.cfg['lock_file']):
+            code, payload = self.health()
+        self.assertEqual(code, 0)
+        self.assertNotIn('backup_interrupted', payload['reasons'])
+        self.assertNotIn('lock_unverifiable', payload['reasons'])
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                self.make_lock_unsafe(symlink)
+                code, payload = self.health()
+                self.assertEqual(code, 1)
+                self.assertEqual(payload['status'], 'unhealthy')
+                self.assertEqual(payload['reasons'].count('backup_interrupted'), 1)
+                self.assertEqual(payload['reasons'].count('lock_unverifiable'), 1)
+                self.assertEqual(self.run.notification_payload, payload)
+
+    def test_unsafe_lock_without_unfinished_run_is_unverifiable(self):
+        self.backup()
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                self.make_lock_unsafe(symlink)
+                with patch.object(fk.fcntl, 'flock', side_effect=AssertionError('health must not lock')):
+                    code, payload = self.health()
+                self.assertEqual(code, 1)
+                self.assertEqual(payload['reasons'], ['lock_unverifiable'])
+
+    def test_health_without_unfinished_run_never_creates_or_takes_lock(self):
+        self.backup()
+        Path(self.cfg['lock_file']).unlink()
+        missing_parent = self.root / 'absent-lock-dir' / 'run.lock'
+        for lock in (self.cfg['lock_file'], str(missing_parent)):
+            with self.subTest(lock=lock):
+                self.cfg['lock_file'] = lock
+                with patch.object(fk.fcntl, 'flock', side_effect=AssertionError('health must not lock')):
+                    code, payload = self.health()
+                self.assertEqual((code, payload['reasons']), (0, []))
+                self.assertFalse(Path(lock).exists())
+        self.assertFalse(missing_parent.parent.exists())
+
+    def test_health_ignores_lock_held_without_unfinished_run(self):
+        self.backup()
+        with fk.Lock(self.cfg['lock_file']):
+            code, payload = self.health()
+        self.assertEqual((code, payload['status'], payload['reasons']), (0, 'healthy', []))
+
+    def test_stranded_full_run_checks_lock_safety_without_locking(self):
+        self.backup()
+        state = Path(self.cfg['state_dir'])
+        fk.atomic_json(state / 'full-latest.json', dict(self.latest(), status='finalizing'))
+        self.backup(requested=[101])
+        self.make_lock_unsafe()
+        with patch.object(fk.fcntl, 'flock', side_effect=AssertionError('health must not lock')):
+            code, payload = self.health()
+        self.assertEqual(code, 1)
+        self.assertEqual(payload['reasons'].count('backup_interrupted'), 1)
+        self.assertEqual(payload['reasons'].count('lock_unverifiable'), 1)
+
     def test_full_preflight_failure_persists_and_repeats_alerts_after_subset(self):
         self.cfg['notification_command'] = ['/test/notify']
         self.backup()
@@ -522,6 +596,50 @@ class RecoveryFailureTests(unittest.TestCase):
         for log in logs:
             self.assertEqual(log.stat().st_mode & 0o777, 0o600)
             self.assertIn('synthetic restore diagnostic', log.read_text())
+
+    def shared_restore_paths(self, local):
+        shared = self.root / 'shared'
+        private = shared / 'private'
+        private.mkdir(parents=True, mode=0o700)
+        moved = private / local.name
+        shutil.copyfile(local, moved)
+        moved.chmod(0o600)
+        return shared, moved
+
+    def assert_ancestor_refused(self, restore, run_id, entry, shared, local):
+        for attempt in (lambda: restore.download(run_id, entry['path'], shared / 'downloads'),
+                        lambda: restore.guest(run_id, entry['path'], local, 901, 'local-zfs', execute=True)):
+            self.run.calls.clear()
+            with self.assertRaisesRegex(fk.Failure, 'ancestor writable by another user'):
+                attempt()
+            self.assertEqual(self.run.calls, [])
+
+    def test_restore_refuses_writable_ancestor_unless_sticky(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        shared, moved = self.shared_restore_paths(local)
+        shared.chmod(0o777)
+        self.assert_ancestor_refused(restore, run_id, entry, shared, moved)
+        self.assertFalse((shared / 'downloads' / entry['path']).exists())
+        shared.chmod(0o1777)
+        downloaded = restore.download(run_id, entry['path'], shared / 'downloads')
+        self.assertEqual(downloaded.read_bytes(), local.read_bytes())
+        restore.guest(run_id, entry['path'], moved, 901, 'local-zfs')
+        self.assertFalse(any(call[0] == 'qmrestore' for call in self.run.calls))
+
+    def test_restore_refuses_ancestor_owned_by_another_user(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        shared, moved = self.shared_restore_paths(local)
+        real_lstat = Path.lstat
+        def foreign_lstat(path):
+            info = real_lstat(path)
+            if path == shared:
+                values = list(info[:10])
+                values[4] = os.geteuid() + 1
+                return os.stat_result(values)
+            return info
+        with patch.object(fk.Path, 'lstat', foreign_lstat):
+            self.assert_ancestor_refused(restore, run_id, entry, shared, moved)
+        self.assertTrue(fk.trusted_ancestors(shared / 'downloads'))
 
     def test_restore_requires_confirmation_that_guest_is_stopped(self):
         restore, run_id, entry, local = self.restore_fixture()
