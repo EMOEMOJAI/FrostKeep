@@ -122,6 +122,22 @@ def private_dir(path):
     return path
 
 
+def trusted_ancestors(path):
+    """Refuse a path whose ancestors another unprivileged user could rename or replace.
+
+    Callers must already have required an absolute path without symlinks.
+    """
+    for ancestor in Path(path).parents:
+        try:
+            info = ancestor.lstat()
+        except OSError as exc:
+            raise Failure("Restore directory has an ancestor writable by another user") from exc
+        writable = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or writable:
+            raise Failure("Restore directory has an ancestor writable by another user")
+    return path
+
+
 def atomic_json(path, value):
     path = Path(path)
     fd, name = tempfile.mkstemp(prefix=".state-", dir=path.parent)
@@ -180,23 +196,51 @@ def load_config(path):
     return cfg
 
 
+class LockBusy(Failure):
+    """The lock file is safe but another process holds it."""
+
+
+def lock_unsafe(path):
+    """Check lock safety without creating, locking or waiting on the lock path."""
+    try:
+        # O_NONBLOCK: a planted FIFO must not hang the check.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or bool(info.st_mode & 0o022)
+
+
 class Lock:
     def __init__(self, path):
         self.path = Path(path)
         self.fd = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             info = os.fstat(self.fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                raise Failure("Unsafe lock file")
+                raise Failure("Lock file is unsafe or cannot be opened")
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BaseException:
-            os.close(self.fd)
-            self.fd = None
-            raise Failure("Another backup or restore is running, or lock file is unsafe")
+        except BaseException as exc:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            if isinstance(exc, BlockingIOError):
+                raise LockBusy("Another backup or restore is running") from exc
+            if isinstance(exc, Interrupted) or not isinstance(exc, Exception):
+                raise
+            # Includes ELOOP (symlink), EACCES (protected_regular) and foreign files.
+            raise Failure("Lock file is unsafe or cannot be opened") from exc
         return self
 
     def __exit__(self, *args):
@@ -868,8 +912,8 @@ class Restore:
         print(json.dumps(match[0], indent=2))
 
     def download(self, run_id, path, destination):
+        directory = trusted_ancestors(private_dir(Path(destination)))
         entry = self.entry(run_id, path)
-        directory = private_dir(Path(destination))
         with Lock(directory / ".download.lock"):
             target = directory / Path(path).name
             if target.exists() or target.is_symlink():
@@ -908,13 +952,13 @@ class Restore:
         target_id = guest_id(target_id)
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", storage):
             raise Failure("Invalid Proxmox storage ID")
+        local = Path(local).absolute()
+        trusted_ancestors(private_dir(local.parent))
         entry = self.entry(run_id, path)
         if entry["role"] != "guest":
             raise Failure("Only guest archives can be restored as a guest")
         if target_id == entry["guest_id"]:
             raise Failure("Restore must use a different guest ID")
-        local = Path(local).absolute()
-        private_dir(local.parent)
         private_file(local)
         self.verify_file(local, entry)
         kind = "qemu" if path.endswith(".vma.zst") else "lxc"
@@ -1168,12 +1212,23 @@ def health(cfg, notify=False, run=None, now=None):
     if full.get("status") in unfinished and full.get("run_id") != latest.get("run_id"):
         # A later subset run cannot own the unfinished full run's lock.
         reasons.append("backup_interrupted")
+        unsafe = lock_unsafe(cfg["lock_file"])
     elif latest.get("status") in unfinished or full.get("status") in unfinished:
+        unsafe = False
         try:
             with Lock(cfg["lock_file"]):
                 reasons.append("backup_interrupted")
-        except Failure:
+        except LockBusy:
             pass
+        except Failure:
+            # An unsafe lock cannot prove that a live run owns the unfinished record.
+            reasons.append("backup_interrupted")
+            unsafe = True
+    else:
+        # Never take or create the lock here: a starting backup must not collide with health.
+        unsafe = lock_unsafe(cfg["lock_file"])
+    if unsafe:
+        reasons.append("lock_unverifiable")
     attempt = state / "attempt.json"
     if record(attempt).get("status") == "failed":
         reasons.append("backup_invocation_failed")
@@ -1216,13 +1271,17 @@ def status(cfg):
         print("No FrostKeep run recorded. Legacy script logs are not included.")
         return 0
     data = json.loads(path.read_text())
-    held = False
+    held = unsafe = False
     try:
         with Lock(cfg["lock_file"]):
             pass
-    except Failure:
+    except LockBusy:
         held = True
-    if data["status"] in ("running", "finalizing") and not held:
+    except Failure:
+        unsafe = True
+    if data["status"] in ("running", "finalizing") and unsafe:
+        data["status"] += " (lock file unsafe or unreadable; inspect it)"
+    elif data["status"] in ("running", "finalizing") and not held:
         data["status"] = "interrupted (no active lock; inspect retained staging files)"
     print(json.dumps({"run_id": data["run_id"], "status": data["status"],
                       "started_at": data["started_at"], "updated_at": data["updated_at"],

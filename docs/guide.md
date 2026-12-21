@@ -35,7 +35,7 @@ Install with `sudo bash scripts/install.sh`, then edit `/etc/frostkeep/config.js
 | `maximum_backup_age_hours` | `840`; full-backup freshness threshold |
 | `notification_command` | `[]`; optional executable and argument array |
 
-Advanced defaults for host paths, database capture, command timeouts and the shared lock are in [the library](../lib/frostkeep/frostkeep.py). Configuration is JSON data; unknown keys are rejected. Use `frostkeep --config /absolute/private/config.json COMMAND` for another configuration.
+Advanced defaults for host paths, database capture, command timeouts and the shared lock are in [the library](../lib/frostkeep/frostkeep.py). Configuration is JSON data; unknown keys are rejected. Use `frostkeep --config /absolute/private/config.json COMMAND` for another configuration. Prefer a root-only directory for `lock_file`; health reports `lock_unverifiable` when the lock cannot be opened safely.
 
 An explicit rclone config file is required. `RCLONE_*` overrides, including config-password injection, are removed. Unattended operation requires a readable working config protected by root permissions and host disk security. Keep software patched and rerun preflight after Proxmox upgrades; container snapshot checks use installed Proxmox internals.
 
@@ -120,7 +120,7 @@ frostkeep restore guest RUN_ID ARCHIVE_NAME \
   --file /srv/frostkeep-restore/ARCHIVE_NAME --target-id 901 --storage local-zfs
 ```
 
-Use a private `0700` destination. Downloads enforce size, SHA-256 and free-space checks, refuse overwrites and remove failed partial files. Retry failed downloads from the beginning.
+Use a private `0700` destination. Its parent directories must be owned by root or the current user and not writable by other users unless sticky, like `/tmp`. Downloads enforce size, SHA-256 and free-space checks, refuse overwrites and remove failed partial files. Retry failed downloads from the beginning.
 
 Replace the target ID and storage with an unused ID and suitable storage on your installation. Review the plan, then repeat the guest command with `--execute`. FrostKeep refuses the original/existing guest ID and keeps the restored guest stopped. A failed restore can leave a partial guest; inspect it manually. Restore only trusted archives.
 

@@ -320,6 +320,18 @@ class WorkflowTests(unittest.TestCase):
         fk.atomic_json(Path(self.cfg["state_dir"]) / "latest.json", data)
         self.assertEqual(fk.status(self.cfg), 1)
 
+    def test_status_reports_unsafe_lock_distinctly_from_interruption(self):
+        self.backup()
+        data = self.latest()
+        data["status"] = "running"
+        fk.atomic_json(Path(self.cfg["state_dir"]) / "latest.json", data)
+        Path(self.cfg["lock_file"]).write_text("")
+        Path(self.cfg["lock_file"]).chmod(0o666)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(fk.status(self.cfg), 1)
+        status = json.loads(output.getvalue())["status"]
+        self.assertEqual(status, "running (lock file unsafe or unreadable; inspect it)")
+
     def test_notification_does_not_include_guest_names_or_remote(self):
         self.cfg["notification_command"] = ["/test/notify"]
         self.backup()
@@ -608,6 +620,99 @@ class WorkflowTests(unittest.TestCase):
             fk.pack_host(self.cfg, work, {"qemu": "VMID", "lxc": "VMID"}, run)
         self.assertTrue((work / "inventory/config.db").is_file())
         self.assertTrue(any(c[0] == "tar" for c in calls))
+
+
+class LockTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name).resolve() / "run.lock"
+        self.opened = []
+        real_open = os.open
+        def tracking_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            self.opened.append(fd)
+            return fd
+        patcher = patch.object(fk.os, "open", side_effect=tracking_open)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assert_closed(self, lock):
+        self.assertIsNone(lock.fd)
+        for fd in self.opened:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def assert_unsafe(self):
+        lock = fk.Lock(self.path)
+        with self.assertRaises(fk.Failure) as caught:
+            lock.__enter__()
+        self.assertNotIsInstance(caught.exception, fk.LockBusy)
+        self.assertEqual(str(caught.exception), "Lock file is unsafe or cannot be opened")
+        self.assert_closed(lock)
+
+    def test_held_lock_is_busy_and_closes_descriptor(self):
+        with fk.Lock(self.path):
+            self.opened.clear()
+            lock = fk.Lock(self.path)
+            with self.assertRaises(fk.LockBusy):
+                lock.__enter__()
+            self.assertEqual(len(self.opened), 1)
+            self.assert_closed(lock)
+        with fk.Lock(self.path):
+            pass
+
+    def test_symlink_lock_is_unsafe_not_busy(self):
+        target = self.path.with_name("target")
+        target.write_text("")
+        target.chmod(0o600)
+        self.path.symlink_to(target)
+        self.assert_unsafe()
+
+    def test_group_writable_lock_is_unsafe_not_busy(self):
+        self.path.write_text("")
+        self.path.chmod(0o620)
+        self.assert_unsafe()
+        self.assertEqual(len(self.opened), 1)
+
+    def test_directory_lock_is_unsafe_not_busy(self):
+        self.path.mkdir()
+        self.assert_unsafe()
+
+    def test_non_locking_safety_check(self):
+        self.assertFalse(fk.lock_unsafe(self.path))
+        self.assertFalse(fk.lock_unsafe(self.path.with_name("absent") / "run.lock"))
+        self.assertFalse(self.path.exists())
+        self.path.write_text("")
+        self.path.chmod(0o600)
+        with patch.object(fk.fcntl, "flock", side_effect=AssertionError("check must not lock")):
+            self.assertFalse(fk.lock_unsafe(self.path))
+        self.path.chmod(0o620)
+        self.assertTrue(fk.lock_unsafe(self.path))
+        self.path.unlink()
+        self.path.symlink_to(self.path.with_name("target"))
+        self.assertTrue(fk.lock_unsafe(self.path))
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertTrue(fk.lock_unsafe(self.path))
+        self.path.rmdir()
+        os.mkfifo(self.path, 0o600)
+        self.assertTrue(fk.lock_unsafe(self.path))
+        for fd in self.opened:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_keyboard_interrupt_propagates_and_closes_descriptor(self):
+        for error in (KeyboardInterrupt(), fk.Interrupted("stop")):
+            with self.subTest(error=type(error).__name__):
+                self.opened.clear()
+                lock = fk.Lock(self.path)
+                with patch.object(fk.fcntl, "flock", side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        lock.__enter__()
+                self.assertIs(caught.exception, error)
+                self.assertNotIsInstance(caught.exception, fk.LockBusy)
+                self.assert_closed(lock)
 
 
 class ProcessTests(unittest.TestCase):
