@@ -58,7 +58,7 @@ flowchart LR
 <summary><strong>Check the requirements</strong></summary>
 
 - A supported Proxmox VE installation with root access.
-- Python 3.10+, rclone, GNU tar, zstd and `setfacl` from the `acl` package.
+- Python 3.11+, rclone, GNU tar, zstd and `setfacl` from the `acl` package.
 - Snapshot support for included container volumes.
 - Staging space for your largest compressed dump, retained failed files and the configured reserve.
 
