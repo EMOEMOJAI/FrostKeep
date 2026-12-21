@@ -4,6 +4,7 @@
 
 - Report unsafe or unopenable lock files as `lock_unverifiable` instead of a held lock in health and status.
 - Refuse restore downloads and guest restores under directories another user could rename or replace.
+- Require Python 3.11 or later; Python 3.10 has reached end of life.
 
 ## 0.3.0 — 2026-09-21
 
