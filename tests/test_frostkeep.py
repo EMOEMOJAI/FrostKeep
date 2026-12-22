@@ -35,17 +35,24 @@ class FakeRunner:
         self.conflict = False
         self.bad_encryption = False
         self.notification_payload = None
+        self.crypt_name, self.raw_name, self.extra_config = "archive", "raw", ""
+        self.raw_calls = []
+        self.raw_listing = [{"Path": "encrypted-object"}]
+        self.raw_dry_run = [{"Remote": "encrypted-object", "Status": "OK"}]
 
     def __call__(self, argv, **kwargs):
         a = [str(v) for v in argv]
         self.calls.append(a)
+        if "extra_env" in kwargs:
+            self.raw_calls.append((a, kwargs["extra_env"]))
         if self.fail(a):
             raise fk.Failure("injected command failure")
         if a[0] == "rclone":
             a = a[3:]
             if a[:2] == ["config", "redacted"]:
                 crypt_type = "s3" if self.bad_encryption else "crypt"
-                return f"[archive]\ntype = {crypt_type}\nremote = raw:example-bucket/archives\n[raw]\ntype = s3\nprovider = AWS\n"
+                return (f"[{self.crypt_name}]\ntype = {crypt_type}\nremote = {self.raw_name}:example-bucket/archives\n"
+                        f"[{self.raw_name}]\ntype = s3\nprovider = AWS\n{self.extra_config}")
             if a[0] == "lsf":
                 return ""
             if a[0] == "copyto":
@@ -55,6 +62,8 @@ class FakeRunner:
                 else:
                     Path(a[2]).write_bytes(self.objects[a[1]]["data"])
                 return ""
+            if a[:2] == ["lsjson", "frostkeepraw:"]:
+                return json.dumps(self.raw_listing)
             if a[0] == "lsjson":
                 if "--stat" in a:
                     if a[1] not in self.objects:
@@ -78,6 +87,8 @@ class FakeRunner:
                 return payload.decode()
             if a[:2] == ["backend", "encode"]:
                 return json.dumps(["encrypted-run/encrypted-object"])
+            if a[:2] == ["backend", "restore"] and "--dry-run" in a:
+                return json.dumps(self.raw_dry_run)
             if a[:2] == ["backend", "restore"]:
                 return json.dumps([{"Remote": "encrypted-object", "Status": "OK"}])
             if a[:2] == ["backend", "restore-status"]:
@@ -383,11 +394,82 @@ class WorkflowTests(unittest.TestCase):
         restore, run_id, entry, local = self.restore_fixture()
         restore.request(run_id, entry["path"])
         self.assertFalse(any("restore" in c for c in self.run.calls))
+        self.assertEqual(self.run.raw_calls, [])
+        self.assert_nothing_raw_in_argv()
         restore.request(run_id, entry["path"], execute=True)
-        call = next(c for c in self.run.calls if "restore" in c)
-        self.assertIn("/encrypted-object", call)
-        self.assertNotIn(entry["path"], call)
-        self.assertIn("priority=Bulk", call)
+        prefix = ["rclone", "--config", self.cfg["rclone_config"]]
+        options = ["-o", "priority=Bulk", "-o", "lifetime=3"]
+        self.assertEqual([argv for argv, _ in self.run.raw_calls], [
+            prefix + ["lsjson", "frostkeepraw:", "--recursive", "--files-only"],
+            prefix + ["backend", "restore", "frostkeepraw:", "--dry-run", *options, "--json"],
+            prefix + ["backend", "restore", "frostkeepraw:", *options, "--json"]])
+        for _, extra_env in self.run.raw_calls:
+            self.assertEqual(extra_env, dict(self.RAW_ENV, RCLONE_INCLUDE="/encrypted-object"))
+        self.assertFalse(any(entry["path"] in c for c in self.run.calls if "restore" in c))
+        self.assert_nothing_raw_in_argv()
+
+    RAW_ENV = {"RCLONE_CONFIG_FROSTKEEPRAW_TYPE": "alias",
+               "RCLONE_CONFIG_FROSTKEEPRAW_REMOTE": "raw:example-bucket/archives/encrypted-run"}
+
+    def assert_nothing_raw_in_argv(self):
+        for argument in (a for call in self.run.calls for a in call):
+            for private in ("example-bucket", "encrypted-run", "encrypted-object"):
+                self.assertNotIn(private, argument)
+
+    def test_retrieval_requests_nothing_unless_selection_is_exactly_one_object(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        for attribute, field in (("raw_listing", "Path"), ("raw_dry_run", "Remote")):
+            selected = {field: "encrypted-object", "Status": "OK"}
+            good = getattr(self.run, attribute)
+            for rows in ([], [selected, selected], [selected, {field: "other"}], [{field: "other"}],
+                         [{field: "nested/encrypted-object"}], [{}], ["encrypted-object"], {}, None):
+                with self.subTest(attribute=attribute, rows=rows):
+                    self.run.raw_calls.clear()
+                    setattr(self.run, attribute, rows)
+                    with self.assertRaisesRegex(fk.Failure, "^Retrieval selection did not match exactly one object$"):
+                        restore.request(run_id, entry["path"], execute=True)
+                    self.assertTrue(self.run.raw_calls)
+                    self.assertFalse(any("restore" in argv and "--dry-run" not in argv for argv, _ in self.run.raw_calls))
+                    if attribute == "raw_listing":
+                        self.assertFalse(any("restore" in argv for argv, _ in self.run.raw_calls))
+            setattr(self.run, attribute, good)
+
+    def test_retrieval_requests_nothing_when_a_selection_check_fails(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        for command in ("lsjson", "--dry-run"):
+            with self.subTest(command=command):
+                self.run.raw_calls.clear()
+                self.run.fail = lambda argv: "frostkeepraw:" in argv and command in argv
+                with self.assertRaises(fk.Failure):
+                    restore.request(run_id, entry["path"], execute=True)
+                self.assertIn(command, self.run.raw_calls[-1][0])
+                self.assertFalse(any("restore" in argv and "--dry-run" not in argv for argv, _ in self.run.raw_calls))
+
+    def test_only_retrieval_commands_receive_extra_environment(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        restore.download(run_id, entry["path"], self.root / "downloads")
+        restore.guest(run_id, entry["path"], local, 901, "local-zfs", execute=True)
+        self.assertEqual(self.run.raw_calls, [])
+        self.assertFalse(any("frostkeepraw:" in argument for call in self.run.calls for argument in call))
+
+    def test_reserved_remote_name_blocks_retrieval_but_not_backup(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        for attribute, name in (("crypt_name", "FrostKeepRaw"), ("raw_name", "frostkeepraw"), ("raw_name", "FROSTKEEPRAW")):
+            with self.subTest(attribute=attribute, name=name), patch.object(self.run, attribute, name):
+                remote = name + ":" if attribute == "crypt_name" else self.cfg["remote"]
+                with patch.dict(self.cfg, remote=remote):
+                    self.assertIn(":example-bucket/archives", restore.rclone.encryption())
+                    with self.assertRaisesRegex(fk.Failure, "^The remote name frostkeepraw is reserved$"):
+                        restore.rclone.raw_object(run_id + "/" + entry["path"])
+                    self.assertEqual(self.backup(), 0)
+        self.assertEqual(self.run.raw_calls, [])
+
+    def test_unrelated_section_with_reserved_name_is_accepted(self):
+        restore, run_id, entry, local = self.restore_fixture()
+        self.run.extra_config = "[frostkeepraw]\ntype = local\n"
+        self.assertEqual(restore.rclone.encryption(), "raw:example-bucket/archives")
+        self.assertEqual(restore.rclone.raw_object(run_id + "/" + entry["path"]),
+                         "raw:example-bucket/archives/encrypted-run/encrypted-object")
 
     def test_guest_restore_plan_and_no_force_or_start(self):
         restore, run_id, entry, local = self.restore_fixture()
@@ -404,9 +486,10 @@ class WorkflowTests(unittest.TestCase):
             restore.retrieval_status(run_id, entry["path"])
         value = json.loads(output.getvalue())
         self.assertEqual(value["Remote"], "encrypted-object")
-        call = next(c for c in self.run.calls if "restore-status" in c)
-        self.assertTrue(call[5].endswith("/encrypted-run"))
-        self.assertNotIn("--include", call)
+        self.assertEqual(self.run.raw_calls, [
+            (["rclone", "--config", self.cfg["rclone_config"], "backend", "restore-status", "frostkeepraw:",
+              "-o", "all", "--json"], self.RAW_ENV)])
+        self.assert_nothing_raw_in_argv()
 
     def test_restore_rejects_world_readable_local_archive(self):
         restore, run_id, entry, local = self.restore_fixture()
@@ -796,6 +879,46 @@ class LockTests(unittest.TestCase):
 
 
 class ProcessTests(unittest.TestCase):
+    RAW_ENV = {"RCLONE_CONFIG_FROSTKEEPRAW_TYPE": "alias", "RCLONE_CONFIG_FROSTKEEPRAW_REMOTE": "raw:synthetic/run"}
+    RAW_ARGV = ["rclone", "lsjson", "frostkeepraw:"]
+
+    def test_extra_environment_is_limited_to_the_raw_alias(self):
+        filtered = dict(self.RAW_ENV, RCLONE_INCLUDE="/leaf")
+        cases = {
+            "empty": (self.RAW_ARGV, {}),
+            "filter alone": (self.RAW_ARGV, {"RCLONE_INCLUDE": "/leaf"}),
+            "type missing": (self.RAW_ARGV, {k: v for k, v in filtered.items() if not k.endswith("_TYPE")}),
+            "target missing": (self.RAW_ARGV, {k: v for k, v in filtered.items() if not k.endswith("_REMOTE")}),
+            "other rclone key": (self.RAW_ARGV, dict(filtered, RCLONE_CONFIG_PASS="x")),
+            "other key": (self.RAW_ARGV, dict(self.RAW_ENV, LD_PRELOAD="x")),
+            "wrong type": (self.RAW_ARGV, dict(filtered, RCLONE_CONFIG_FROSTKEEPRAW_TYPE="local")),
+            "NUL": (self.RAW_ARGV, dict(filtered, RCLONE_INCLUDE="/le\0af")),
+            "not text": (self.RAW_ARGV, dict(filtered, RCLONE_INCLUDE=Path("/leaf"))),
+            "other program": (["sh", "frostkeepraw:"], filtered),
+            "other rclone path": (["/tmp/rclone", "frostkeepraw:"], filtered),
+            "no alias": (["rclone", "lsjson", "archive:"], filtered),
+            "alias with a path": (["rclone", "lsjson", "frostkeepraw:other"], filtered),
+        }
+        for name, (argv, extra_env) in cases.items():
+            with self.subTest(name), patch.object(fk.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(ValueError, "extra_env is reserved"):
+                    fk.Runner()(argv, extra_env=extra_env)
+                popen.assert_not_called()
+
+    def test_inherited_rclone_environment_is_stripped_before_the_raw_alias_is_added(self):
+        hostile = {"RCLONE_INCLUDE": "*", "RCLONE_EXCLUDE": "*", "RCLONE_CONFIG_PASS": "x",
+                   "RCLONE_CONFIG_FROSTKEEPRAW_TYPE": "local", "RCLONE_CONFIG_FROSTKEEPRAW_REMOTE": "/hostile"}
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "rclone"
+            probe.write_text(f"#!{sys.executable}\nimport json, os\n"
+                             "print(json.dumps({k: v for k, v in os.environ.items() if k.startswith('RCLONE_')}))\n")
+            probe.chmod(0o700)
+            with patch.dict(os.environ, hostile), patch.object(fk, "SAFE_PATH", directory + ":" + fk.SAFE_PATH):
+                for extra_env in (None, self.RAW_ENV, dict(self.RAW_ENV, RCLONE_INCLUDE="/leaf")):
+                    with self.subTest(extra_env=extra_env):
+                        seen = json.loads(fk.Runner(timeout=30)(self.RAW_ARGV, extra_env=extra_env))
+                        self.assertEqual(seen, extra_env or {})
+
     def test_subprocess_umask_is_scoped_and_private_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
             first, second = Path(directory) / "normal", Path(directory) / "dump"
