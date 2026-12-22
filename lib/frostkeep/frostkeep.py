@@ -50,6 +50,13 @@ DEFAULTS = {
     ],
     "cluster_database": "/var/lib/pve-cluster/config.db",
 }
+# Retrieval commands reach the raw S3 bucket through this environment-defined
+# rclone alias, so other local users cannot read its target from the process list.
+RAW_NAME = "frostkeepraw"
+RAW_REMOTE = RAW_NAME + ":"
+RAW_TYPE_ENV = "RCLONE_CONFIG_FROSTKEEPRAW_TYPE"
+RAW_REMOTE_ENV = "RCLONE_CONFIG_FROSTKEEPRAW_REMOTE"
+RAW_FILTER_ENV = "RCLONE_INCLUDE"
 RUN_PATTERN = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}"
 # Match VZDump::LXC::prepare's backup-only capability check. The public
 # /lxc/ID/feature endpoint also checks excluded volumes and bind mounts.
@@ -272,7 +279,9 @@ class Runner:
         self.log = log
 
     def __call__(self, argv, capture=True, timeout=None, input_text=None, umask=0o077,
-                 max_output_bytes=None, output_file=None, output_check=None):
+                 max_output_bytes=None, output_file=None, output_check=None, extra_env=None):
+        if extra_env is not None:
+            self.check_raw_env(argv, extra_env)
         bounded = max_output_bytes is not None or output_file is not None
         if max_output_bytes is not None and (type(max_output_bytes) is not int or max_output_bytes < 0):
             raise ValueError("max_output_bytes must be a nonnegative integer")
@@ -283,6 +292,7 @@ class Runner:
         env = dict(os.environ, PATH=SAFE_PATH, LC_ALL="C")
         # Config/environment filters must never change file selection or encryption.
         env = {k: v for k, v in env.items() if not k.startswith("RCLONE_")}
+        env.update(extra_env or {})
         sink = self.log if self.log is not None else subprocess.DEVNULL
         with subprocess.Popen([str(a) for a in argv], stdout=subprocess.PIPE if capture or output_file is not None else sink,
                               stderr=sink, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -307,6 +317,16 @@ class Runner:
             if proc.returncode:
                 raise Failure(f"{Path(str(argv[0])).name} failed (exit {proc.returncode}); inspect the private run log")
             return out or ""
+
+    @staticmethod
+    def check_raw_env(argv, extra_env):
+        """Permit only the raw-bucket alias, with or without its one-object filter."""
+        required = {RAW_TYPE_ENV, RAW_REMOTE_ENV}
+        if (set(extra_env) not in (required, required | {RAW_FILTER_ENV})
+                or any(not isinstance(v, str) or "\0" in v for v in extra_env.values())
+                or extra_env[RAW_TYPE_ENV] != "alias"
+                or argv[0] != "rclone" or RAW_REMOTE not in argv):
+            raise ValueError("extra_env is reserved for rclone calls through the raw bucket alias")
 
     @staticmethod
     def signal_group(proc, sig):
@@ -368,6 +388,13 @@ class Rclone:
         except (ValueError, RecursionError) as exc:
             raise Failure("rclone returned invalid JSON") from exc
 
+    def raw_call(self, parent, leaf, *args, **kwargs):
+        """Run a JSON command on RAW_REMOTE; parent and leaf come from raw_object()."""
+        extra_env = {RAW_TYPE_ENV: "alias", RAW_REMOTE_ENV: parent}
+        if leaf is not None:
+            extra_env[RAW_FILTER_ENV] = "/" + leaf
+        return self.json(*args, extra_env=extra_env, **kwargs)
+
     def encryption(self):
         private_file(self.cfg["rclone_config"])
         # Read redacted config only; never print, persist or log it.
@@ -410,15 +437,19 @@ class Rclone:
     def raw_object(self, relative):
         underlying = self.encryption()
         root, prefix = self.cfg["remote"].split(":", 1)
+        # The environment definition of the alias would override either remote.
+        if RAW_NAME in (root.casefold(), underlying.split(":", 1)[0].casefold()):
+            raise Failure(f"The remote name {RAW_NAME} is reserved")
         plaintext = "/".join(p for p in (prefix.strip("/"), relative_path(relative)) if p)
         encoded = self.json("backend", "encode", root + ":", plaintext)
         if not isinstance(encoded, list) or len(encoded) != 1:
             raise Failure("Cannot resolve encrypted S3 object name")
         key = encoded[0]
         # Crypt base64 can start with '-', and base32768 uses Unicode names.
+        # Refuse globs, and CSV syntax because rclone parses RCLONE_INCLUDE as CSV.
         if (not isinstance(key, str) or len(key.encode("utf-8")) > 4096
                 or any(part in ("", ".", "..") for part in key.split("/"))
-                or any(c in "\\:*?[]{}" or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key)):
+                or any(c in "\\:*?[]{},\"" or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key)):
             raise Failure("Invalid encrypted S3 object name")
         return underlying.rstrip("/") + "/" + key
 
@@ -903,12 +934,19 @@ class Restore:
             raise Failure("Retrieval requires Bulk or Standard priority and 1–30 days")
         raw = self.rclone.raw_object(entry.get("source_run", run_id) + "/" + path)
         parent, leaf = raw.rsplit("/", 1)
-        args = ["backend", "restore", parent, "--include", "/" + leaf,
-                "-o", f"priority={tier}", "-o", f"lifetime={days}"]
+        options = ("-o", f"priority={tier}", "-o", f"lifetime={days}")
         if not execute:
             print(f"PLAN: retrieve one encrypted object ({entry['size']} plaintext bytes), {tier}, {days} days. Charges may apply. Use --execute to submit.")
             return
-        result = self.rclone.json(*args, max_output_bytes=MAX_MARKER_BYTES)
+        # An ignored filter would request (and bill) every object in the run, so prove
+        # the selection first with the same environment. The listing can never spend.
+        for field, command in (("Path", ("lsjson", RAW_REMOTE, "--recursive", "--files-only")),
+                               ("Remote", ("backend", "restore", RAW_REMOTE, "--dry-run", *options))):
+            rows = self.rclone.raw_call(parent, leaf, *command, max_output_bytes=MAX_MARKER_BYTES)
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get(field) != leaf:
+                raise Failure("Retrieval selection did not match exactly one object")
+        result = self.rclone.raw_call(parent, leaf, "backend", "restore", RAW_REMOTE, *options,
+                                      max_output_bytes=MAX_MARKER_BYTES)
         if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict) or result[0].get("Status") != "OK" or result[0].get("Remote") != leaf:
             raise Failure("Retrieval was not confirmed for exactly one object; inspect restore status")
         print("Retrieval requested for one archive. Use restore retrieval-status before downloading.")
@@ -919,8 +957,8 @@ class Restore:
         # Some rclone versions reject a file target; restore-status ignores filters.
         # Query only the enclosing run directory and select the exact encoded name.
         parent, leaf = raw.rsplit("/", 1)
-        result = self.rclone.json("backend", "restore-status", parent, "-o", "all",
-                                  max_output_bytes=MAX_MANIFEST_BYTES)
+        result = self.rclone.raw_call(parent, None, "backend", "restore-status", RAW_REMOTE, "-o", "all",
+                                      max_output_bytes=MAX_MANIFEST_BYTES)
         if not isinstance(result, list):
             raise Failure("Invalid retrieval status response")
         match = [item for item in result if isinstance(item, dict) and item.get("Remote") == leaf]

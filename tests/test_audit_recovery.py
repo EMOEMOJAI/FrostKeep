@@ -285,19 +285,26 @@ class RecoveryAuditTests(unittest.TestCase):
         restore, run_id, entry, _ = self.restore_fixture()
         for encoded in ("encoded/-AbCd_123", "\u4e00\u4e8c/\u4e09\u56db"):
             with self.subTest(encoded=encoded):
+                parent, leaf = encoded.split("/")
                 def backend(*args, **kwargs):
                     if args[:2] == ("backend", "encode"):
                         return [encoded]
-                    if args[:2] == ("backend", "restore"):
-                        self.assertEqual(args[args.index("--include") + 1], "/" + encoded.split("/")[-1])
-                        return [{"Remote": encoded.split("/")[-1], "Status": "OK"}]
+                    self.assertEqual(kwargs["extra_env"], {
+                        "RCLONE_CONFIG_FROSTKEEPRAW_TYPE": "alias",
+                        "RCLONE_CONFIG_FROSTKEEPRAW_REMOTE": "raw:example-bucket/archives/" + parent,
+                        "RCLONE_INCLUDE": "/" + leaf})
+                    self.assertFalse(any(leaf in arg or parent in arg for arg in args))
+                    if args[:2] == ("lsjson", "frostkeepraw:"):
+                        return [{"Path": leaf}]
+                    if args[:3] == ("backend", "restore", "frostkeepraw:"):
+                        return [{"Remote": leaf, "Status": "OK"}]
                     raise AssertionError(args)
                 with patch.object(restore, "entry", return_value=entry), \
                      patch.object(restore.rclone, "json", side_effect=backend):
                     restore.request(run_id, entry["path"], execute=True)
-        for encoded in ("../outside", "dir/*", "dir/[ab]", "dir/a\nb"):
+        for encoded in ("../outside", "dir/*", "dir/[ab]", "dir/a\nb", "dir/a,b", 'dir/a"b', "a,b/leaf"):
             with self.subTest(encoded=encoded), patch.object(restore.rclone, "json", return_value=[encoded]):
-                with self.assertRaises(fk.Failure):
+                with self.assertRaisesRegex(fk.Failure, "Invalid encrypted S3 object name"):
                     restore.rclone.raw_object(run_id + "/" + entry["path"])
 
 

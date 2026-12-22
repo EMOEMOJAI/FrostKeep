@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep the bucket name and encrypted object path of `restore request` and `restore retrieval-status` off rclone's command line, where other local users could read them, and prove a retrieval selects exactly one object before requesting it. The rclone remote name `frostkeepraw` is now reserved for these commands.
+
 ## 0.4.0 — 2026-12-21
 
 - Report unsafe or unopenable lock files as `lock_unverifiable` instead of a held lock in health and status.

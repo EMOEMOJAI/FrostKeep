@@ -113,7 +113,7 @@ frostkeep restore request RUN_ID ARCHIVE_NAME --tier Bulk --days 3 --execute
 frostkeep restore retrieval-status RUN_ID ARCHIVE_NAME
 ```
 
-Listing alone does not prove completion. Retrieval targets one encrypted object and can incur charges. Wait for AWS to finish; an absent restore status does not prove readiness. Download before the temporary copy expires. See [AWS retrieval options](https://docs.aws.amazon.com/AmazonS3/latest/userguide/restoring-objects-retrieval-options.html).
+Listing alone does not prove completion. Retrieval targets one encrypted object and can incur charges. Wait for AWS to finish; an absent restore status does not prove readiness. `request` and `retrieval-status` pass the bucket and encrypted object path to rclone through its environment, not its command line; on Linux only the same user and privileged processes can read it. Download before the temporary copy expires. See [AWS retrieval options](https://docs.aws.amazon.com/AmazonS3/latest/userguide/restoring-objects-retrieval-options.html).
 
 ```sh
 frostkeep restore download RUN_ID ARCHIVE_NAME --destination /srv/frostkeep-restore
