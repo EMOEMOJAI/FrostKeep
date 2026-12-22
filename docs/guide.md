@@ -13,7 +13,7 @@ directory_name_encryption = true
 # Set password and password2 privately with rclone config.
 ```
 
-Keep the entire rclone configuration, encryption material and account recovery instructions in an independent encrypted recovery kit. Record the bucket, region and prefix holding your backups. Test that the kit decrypts a small file. rclone-obscured passwords are reversible; losing the crypt keys can make backups unreadable.
+Keep the entire rclone configuration, encryption material and account recovery instructions in an independent encrypted recovery kit. Record the bucket, region and prefix holding your backups, and the ID of each guest: manifests identify guests by ID only, never by name. Test that the kit decrypts a small file. rclone-obscured passwords are reversible; losing the crypt keys can make backups unreadable.
 
 Use a backup identity with list, upload/multipart, object inspection and metadata-read permissions; keep object/version deletion denied. Recovery needs read and `s3:RestoreObject` permissions, plus relevant KMS permissions when applicable. FrostKeep does not configure IAM, retention or Object Lock. See [rclone permissions](https://rclone.org/s3/#s3-permissions).
 
