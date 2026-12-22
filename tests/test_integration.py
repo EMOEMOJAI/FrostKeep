@@ -64,7 +64,7 @@ class RawAliasIntegration(unittest.TestCase):
         self.encrypted = self.root / "bucket"
         self.config = self.root / "rclone.conf"
         self.binary = shutil.which("rclone")
-        self.secret = subprocess.check_output([self.binary, "obscure", "public-synthetic-encoding-fixture"], text=True).strip()
+        self.obscured = subprocess.check_output([self.binary, "obscure", "public-synthetic-encoding-fixture"], text=True).strip()
         # Find a Homebrew or CI rclone without loosening Runner's exact argv[0] check.
         safe_path = patch.object(fk, "SAFE_PATH", str(Path(self.binary).parent) + ":" + fk.SAFE_PATH)
         safe_path.start()
@@ -87,7 +87,7 @@ class RawAliasIntegration(unittest.TestCase):
         self.rclone = self.restore.rclone
 
     def write_config(self, remote, encoding, extra=""):
-        self.config.write_text(f"[archive]\ntype = crypt\nremote = {remote}\npassword = {self.secret}\n"
+        self.config.write_text(f"[archive]\ntype = crypt\nremote = {remote}\npassword = {self.obscured}\n"
                                f"filename_encryption = standard\ndirectory_name_encryption = true\nfilename_encoding = {encoding}\n{extra}")
         self.config.chmod(0o600)
 
